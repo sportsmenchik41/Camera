@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Дозор: камера из телефона</title>
+<style>
+:root{--bg:#e9eef0;--fg:#13252c;--card:#fff;--line:#b9c8cd;--acc:#006d77;--on:#e8a317;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1b20;--fg:#e4eef0;--card:#182a31;--line:#36505a;--acc:#2a9d8f;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;max-width:640px;margin-inline:auto}
+h1{margin:0 0 12px;font-size:30px}
+button,input,select{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;width:100%;margin-top:8px}
+button.main{background:var(--acc);border-color:var(--acc);color:#fff}
+button.on{background:var(--on);border-color:var(--on);color:#13252c}
+video{width:100%;background:#000;border-radius:8px;aspect-ratio:4/3}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+[hidden]{display:none!important}
+#dim{position:fixed;inset:0;background:#000;z-index:9}
+#status{font-weight:600}
+</style>
+</head>
+<body>
+<h1>Дозор</h1>
+<p id="status">Выберите роль этого телефона.</p>
+
+<section id="home">
+  <input id="code" placeholder="Код камеры (для просмотра)" autocapitalize="off">
+  <button class="main" id="beCam">Это камера</button>
+  <button id="beView">Смотреть камеру</button>
+  <details>
+    <summary>TURN-сервер (если не соединяется вне дома)</summary>
+    <input id="tUrl" placeholder="turn:адрес:порт">
+    <input id="tUser" placeholder="Логин">
+    <input id="tPass" placeholder="Пароль" type="password">
+  </details>
+</section>
+
+<section id="app" hidden>
+  <video id="video" playsinline autoplay></video>
+  <audio id="talkAudio" autoplay></audio>
+  <div id="camUI" hidden>
+    <p>Код: <b id="myCode"></b></p>
+    <button id="camDim">Затемнить экран</button>
+  </div>
+  <div id="viewUI" hidden>
+    <button class="main" id="talk">Держите, чтобы говорить</button>
+    <div class="row">
+      <button id="torch">Фонарик</button>
+      <button id="dimRemote">Затемнить камеру</button>
+      <button id="rec">Записать</button>
+      <select id="quality" aria-label="Качество">
+        <option value="360">360p</option>
+        <option value="720" selected>720p</option>
+        <option value="1080">1080p</option>
+      </select>
+    </div>
+  </div>
+</section>
+<pre id="log" style="white-space:pre-wrap;font-size:12px"></pre>
+<div id="dim" hidden></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const say=t=>$('status').textContent=t;
+const store={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
+['code','tUrl','tUser','tPass'].forEach(k=>{$(k).value=store.get(k);$(k).onchange=()=>store.set(k,$(k).value.trim())});
+
+function newPeer(id){
+  const url=$('tUrl').value.trim();
+  const opts=url?{config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:url,username:$('tUser').value,credential:$('tPass').value}]}}:{};
+  const p=id?new Peer(id,opts):new Peer(opts);
+  p.on('disconnected',()=>setTimeout(()=>{if(!p.destroyed)p.reconnect()},3000));
+  p.on('open',()=>log('Сервер связи: есть'));
+  p.on('error',e=>{log('Ошибка: '+e.type+' '+e.message);say(e.type==='peer-unavailable'?'Камера не в сети. Проверьте код.':e.type==='unavailable-id'?'Код ещё занят. Подождите минуту и обновите страницу.':'Ошибка связи: '+e.type)});
+  return p;
+}
+function log(t){$('log').textContent+=t+'\n'}
+window.onerror=m=>log('Сбой: '+m);
+log('v2, '+(navigator.userAgent.match(/Android [^;)]+|Chrome\/\d+/g)||[]).join(', ')+', PeerJS: '+(window.Peer?'загружен':'не загружен'));
+function show(ui){$('home').hidden=true;$('app').hidden=false;$(ui).hidden=false}
+let lock;
+async function keepAwake(){try{lock=await navigator.wakeLock.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)keepAwake()});
+
+/* Камера */
+$('beCam').onclick=async()=>{
+  let stream;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',height:{ideal:720}},audio:{echoCancellation:true,noiseSuppression:true}});
+  }catch{return say('Разрешите доступ к камере и микрофону.')}
+  let code=store.get('camCode');
+  if(!code){code=[...crypto.getRandomValues(new Uint8Array(12))].map(b=>(b%36).toString(36)).join('');store.set('camCode',code)}
+  show('camUI');keepAwake();
+  $('video').muted=true;$('video').srcObject=stream;
+  $('video').play().catch(e=>log('play: '+e.name));
+  const t=stream.getVideoTracks()[0];
+  log('Камера: '+t.label+', '+t.readyState+(t.muted?', нет кадров':''));
+  setTimeout(()=>log('Кадр: '+$('video').videoWidth+'x'+$('video').videoHeight+(t.muted?', нет кадров':'')),3000);$('myCode').textContent=code;
+  const track=stream.getVideoTracks()[0];
+  const peer=newPeer('dozor-'+code);
+  let conn,call,torch=false;
+  peer.on('open',()=>say('Камера в сети. Жду зрителя.'));
+  peer.on('connection',c=>{
+    c.on('open',()=>{
+      if(conn)conn.close();
+      if(call)call.close();
+      conn=c;
+      call=peer.call(c.peer,stream);
+      call.on('stream',s=>{$('talkAudio').srcObject=s;$('talkAudio').play().catch(()=>{})});
+      say('Зритель подключён.');
+    });
+    c.on('data',async m=>{
+      if(c!==conn)return;
+      try{
+        if(m.cmd==='torch'){
+          if(!track.getCapabilities().torch)return c.send({msg:'Фонарик на этой камере недоступен.'});
+          torch=!torch;
+          await track.applyConstraints({advanced:[{torch}]});
+          c.send({torch});
+        }
+        if(m.cmd==='dim'){$('dim').hidden=!$('dim').hidden;c.send({dim:!$('dim').hidden})}
+        if(m.cmd==='quality'){
+          await track.applyConstraints({height:{ideal:m.value},advanced:torch?[{torch}]:[]});
+          c.send({msg:'Качество: '+track.getSettings().height+'p'});
+        }
+      }catch{c.send({msg:'Камера не смогла выполнить команду.'})}
+    });
+    c.on('close',()=>{if(c===conn){say('Зритель отключился.');call&&call.close()}});
+  });
+};
+$('camDim').onclick=()=>$('dim').hidden=false;
+$('dim').onclick=()=>$('dim').hidden=true;
+
+/* Зритель */
+$('beView').onclick=async()=>{
+  const code=$('code').value.trim().toLowerCase();
+  if(!code)return say('Введите код камеры.');
+  store.set('code',code);
+  let mic;
+  try{mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true}});mic.getAudioTracks()[0].enabled=false}
+  catch{say('Без микрофона можно только смотреть.')}
+  show('viewUI');keepAwake();
+  const peer=newPeer();
+  let conn,remote,recorder,retry;
+  const reconnect=()=>{clearTimeout(retry);retry=setTimeout(connect,4000)};
+  function connect(){
+    if(conn&&conn.open)return;
+    if(conn)conn.close();
+    say('Подключаюсь...');
+    conn=peer.connect('dozor-'+code,{reliable:true});
+    conn.on('open',()=>clearTimeout(retry));
+    conn.on('data',m=>{
+      if(m.msg)say(m.msg);
+      if('torch'in m)$('torch').classList.toggle('on',m.torch);
+      if('dim'in m)$('dimRemote').classList.toggle('on',m.dim);
+    });
+    conn.on('close',()=>{say('Связь потеряна.');recorder?.state==='recording'&&recorder.stop();reconnect()});
+    reconnect();
+  }
+  peer.on('open',connect);
+  peer.on('error',reconnect);
+  peer.on('call',call=>{
+    call.answer(mic);
+    call.on('stream',s=>{remote=s;$('video').srcObject=s;$('video').play().catch(()=>{$('video').controls=true});say('Прямой эфир.')});
+  });
+  const send=m=>conn&&conn.open?conn.send(m):say('Нет связи с камерой.');
+  $('torch').onclick=()=>send({cmd:'torch'});
+  $('dimRemote').onclick=()=>send({cmd:'dim'});
+  $('quality').onchange=e=>send({cmd:'quality',value:+e.target.value});
+  const talk=on=>{if(!mic)return;mic.getAudioTracks()[0].enabled=on;$('talk').classList.toggle('on',on);$('video').muted=on};
+  $('talk').onpointerdown=e=>{$('talk').setPointerCapture(e.pointerId);talk(true)};
+  $('talk').onpointerup=$('talk').onpointercancel=()=>talk(false);
+  $('talk').oncontextmenu=e=>e.preventDefault();
+  $('talk').style.touchAction='none';
+  $('rec').onclick=()=>{
+    if(recorder?.state==='recording')return recorder.stop();
+    if(!remote)return say('Сначала дождитесь видео.');
+    const chunks=[];
+    recorder=new MediaRecorder(remote);
+    recorder.ondataavailable=e=>chunks.push(e.data);
+    recorder.onstop=()=>{
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(new Blob(chunks,{type:recorder.mimeType}));
+      a.download='dozor-'+new Date().toISOString().slice(0,19).replace(/:/g,'-')+'.webm';
+      a.click();
+      $('rec').textContent='Записать';$('rec').classList.remove('on');
+    };
+    recorder.start(1000);
+    $('rec').textContent='Остановить запись';$('rec').classList.add('on');
+  };
+};
+</script>
+</body>
+</html>
