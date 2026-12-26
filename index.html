@@ -60,25 +60,142 @@ video{width:100%;background:#000;border-radius:8px;aspect-ratio:4/3}
 <pre id="log" style="white-space:pre-wrap;font-size:12px"></pre>
 <div id="dim" hidden></div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 const say=t=>$('status').textContent=t;
 const store={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
 ['code','tUrl','tUser','tPass'].forEach(k=>{$(k).value=store.get(k);$(k).onchange=()=>store.set(k,$(k).value.trim())});
 
+/* Связь: MQTT-брокеры для знакомства телефонов, дальше прямой WebRTC */
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const rnd=()=>Math.random().toString(36).slice(2,10);
+class Emitter{h={};on(e,f){this.h[e]=f}emit(e,a){this.h[e]?.(a)}}
+class Link extends Emitter{
+  open=false;
+  constructor(net,peer,id,kind){
+    super();Object.assign(this,{net,peer,id,kind});
+    this.pc=new RTCPeerConnection({iceServers:net.ice});
+    this.pc.ontrack=e=>this.emit('stream',e.streams[0]);
+    this.pc.onconnectionstatechange=()=>{const s=this.pc.connectionState;log('Связь ('+kind+'): '+s);if(s==='failed')this.close()};
+    net.links[id]=this;
+  }
+  channel(dc){
+    this.dc=dc;
+    dc.onopen=()=>{this.open=true;this.emit('open')};
+    dc.onmessage=e=>this.emit('data',JSON.parse(e.data));
+    dc.onclose=()=>this.close();
+  }
+  send(m){this.dc.send(JSON.stringify(m))}
+  async describe(type){
+    const pc=this.pc;
+    await pc.setLocalDescription(type==='offer'?await pc.createOffer():await pc.createAnswer());
+    await new Promise(done=>{
+      if(pc.iceGatheringState==='complete')return done();
+      pc.onicegatheringstatechange=()=>pc.iceGatheringState==='complete'&&done();
+      setTimeout(done,3000);
+    });
+    this.net.post(this.peer,{type,link:this.id,kind:this.kind,sdp:pc.localDescription.sdp});
+  }
+  async answer(stream){
+    stream?.getTracks().forEach(t=>this.pc.addTrack(t,stream));
+    await this.pc.setRemoteDescription({type:'offer',sdp:this.offer});
+    await this.describe('answer');
+  }
+  close(){
+    if(this.closed)return;
+    this.closed=true;const was=this.open;this.open=false;
+    this.pc.close();delete this.net.links[this.id];
+    if(was)this.emit('close');
+  }
+}
+class Peer extends Emitter{
+  links={};seen=new Set();clients=[];
+  constructor(id,opts){
+    super();
+    if(typeof id!=='string'){opts=id;id=null}
+    this.id=id||'v-'+rnd();
+    this.ice=opts?.config?.iceServers||[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}];
+    if(!window.mqtt)return void log('Библиотека связи не загрузилась.');
+    let opened=false;
+    for(const url of BROKERS){
+      const c=mqtt.connect(url,{reconnectPeriod:5000});
+      this.clients.push(c);
+      const host=new URL(url).hostname;
+      c.on('connect',()=>{
+        log('Брокер есть: '+host);
+        if(this.topic)c.subscribe(this.topic);
+        if(!opened){opened=true;this.emit('open')}
+      });
+      c.on('error',e=>log(host+': '+e.message));
+      c.on('message',(t,data)=>this.receive(data));
+    }
+    if(id)this.join(id);
+  }
+  async join(room){
+    if(this.room===room)return this.joining;
+    this.room=room;
+    return this.joining=(async()=>{
+      const hash=async s=>new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)));
+      this.key=await crypto.subtle.importKey('raw',await hash('key:'+room),'AES-GCM',false,['encrypt','decrypt']);
+      this.topic='dozor/'+[...await hash('topic:'+room)].slice(0,12).map(b=>b.toString(16).padStart(2,'0')).join('');
+      this.clients.forEach(c=>c.connected&&c.subscribe(this.topic));
+    })();
+  }
+  async post(to,msg){
+    await this.joining;
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const body=new TextEncoder().encode(JSON.stringify({...msg,to,from:this.id,n:rnd(),time:Date.now()}));
+    const enc=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},this.key,body));
+    const packet=btoa(String.fromCharCode(...iv,...enc));
+    this.clients.forEach(c=>c.connected&&c.publish(this.topic,packet));
+  }
+  async receive(data){
+    let m;
+    try{
+      const raw=Uint8Array.from(atob(data.toString()),x=>x.charCodeAt(0));
+      m=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12)},this.key,raw.slice(12))));
+    }catch{return}
+    if(m.to!==this.id||this.seen.has(m.n))return;
+    this.seen.add(m.n);
+    if(m.type==='answer'){
+      const l=this.links[m.link];
+      if(l&&l.pc.signalingState==='have-local-offer')await l.pc.setRemoteDescription({type:'answer',sdp:m.sdp});
+      return;
+    }
+    const l=new Link(this,m.from,m.link,m.kind);
+    if(m.kind==='data'){
+      l.pc.ondatachannel=e=>l.channel(e.channel);
+      this.emit('connection',l);
+    }
+    l.offer=m.sdp;
+    if(m.kind==='data')l.answer();else this.emit('call',l);
+  }
+  connect(to){
+    const l=new Link(this,to,rnd(),'data');
+    l.channel(l.pc.createDataChannel('cmd'));
+    this.join(to).then(()=>l.describe('offer'));
+    return l;
+  }
+  call(to,stream){
+    const l=new Link(this,to,rnd(),'media');
+    stream.getTracks().forEach(t=>l.pc.addTrack(t,stream));
+    l.describe('offer');
+    return l;
+  }
+}
+
 function newPeer(id){
   const url=$('tUrl').value.trim();
   const opts=url?{config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:url,username:$('tUser').value,credential:$('tPass').value}]}}:{};
   const p=id?new Peer(id,opts):new Peer(opts);
   p.on('disconnected',()=>setTimeout(()=>{if(!p.destroyed)p.reconnect()},3000));
-  p.on('open',()=>log('Сервер связи: есть'));
-  p.on('error',e=>{log('Ошибка: '+e.type+' '+e.message);say(e.type==='peer-unavailable'?'Камера не в сети. Проверьте код.':e.type==='unavailable-id'?'Код ещё занят. Подождите минуту и обновите страницу.':'Ошибка связи: '+e.type)});
+    p.on('error',e=>{log('Ошибка: '+e.type+' '+e.message);say(e.type==='peer-unavailable'?'Камера не в сети. Проверьте код.':e.type==='unavailable-id'?'Код ещё занят. Подождите минуту и обновите страницу.':'Ошибка связи: '+e.type)});
   return p;
 }
 function log(t){$('log').textContent+=t+'\n'}
 window.onerror=m=>log('Сбой: '+m);
-log('v3, '+(navigator.userAgent.match(/Android [^;)]+|Chrome\/\d+/g)||[]).join(', ')+', PeerJS: '+(window.Peer?'загружен':'не загружен'));
+log('v4, '+(navigator.userAgent.match(/Android [^;)]+|Chrome\/\d+/g)||[]).join(', ')+', MQTT: '+(window.mqtt?'загружен':'не загружен'));
 function show(ui){$('home').hidden=true;$('app').hidden=false;$(ui).hidden=false}
 let lock;
 async function keepAwake(){try{lock=await navigator.wakeLock.request('screen')}catch{}}
@@ -148,7 +265,7 @@ $('beView').onclick=async()=>{
   show('viewUI');keepAwake();
   const peer=newPeer();
   let conn,remote,recorder,retry;
-  const reconnect=()=>{clearTimeout(retry);retry=setTimeout(connect,4000)};
+  const reconnect=()=>{clearTimeout(retry);retry=setTimeout(()=>{log('Камера пока не отвечает, повторяю.');connect()},12000)};
   function connect(){
     if(conn&&conn.open)return;
     if(conn)conn.close();
