@@ -78,7 +78,7 @@ function newPeer(id){
 }
 function log(t){$('log').textContent+=t+'\n'}
 window.onerror=m=>log('Сбой: '+m);
-log('v2, '+(navigator.userAgent.match(/Android [^;)]+|Chrome\/\d+/g)||[]).join(', ')+', PeerJS: '+(window.Peer?'загружен':'не загружен'));
+log('v3, '+(navigator.userAgent.match(/Android [^;)]+|Chrome\/\d+/g)||[]).join(', ')+', PeerJS: '+(window.Peer?'загружен':'не загружен'));
 function show(ui){$('home').hidden=true;$('app').hidden=false;$(ui).hidden=false}
 let lock;
 async function keepAwake(){try{lock=await navigator.wakeLock.request('screen')}catch{}}
@@ -86,10 +86,12 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)keepAwake(
 
 /* Камера */
 $('beCam').onclick=async()=>{
+  if($('beCam').disabled)return;
+  $('beCam').disabled=$('beView').disabled=true;
   let stream;
   try{
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',height:{ideal:720}},audio:{echoCancellation:true,noiseSuppression:true}});
-  }catch{return say('Разрешите доступ к камере и микрофону.')}
+  }catch(e){$('beCam').disabled=$('beView').disabled=false;log('Камера: '+e.name);return say('Разрешите доступ к камере и микрофону.')}
   let code=store.get('camCode');
   if(!code){code=[...crypto.getRandomValues(new Uint8Array(12))].map(b=>(b%36).toString(36)).join('');store.set('camCode',code)}
   show('camUI');keepAwake();
@@ -135,9 +137,11 @@ $('dim').onclick=()=>$('dim').hidden=true;
 
 /* Зритель */
 $('beView').onclick=async()=>{
+  if($('beView').disabled)return;
   const code=$('code').value.trim().toLowerCase();
   if(!code)return say('Введите код камеры.');
   store.set('code',code);
+  $('beCam').disabled=$('beView').disabled=true;
   let mic;
   try{mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true}});mic.getAudioTracks()[0].enabled=false}
   catch{say('Без микрофона можно только смотреть.')}
